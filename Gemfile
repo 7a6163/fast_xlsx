@@ -14,7 +14,7 @@ gem "minitest", "~> 6.1"
 
 gem "cgi" # roo requires cgi, which Ruby 4.0 no longer bundles
 gem "roo", "~> 4.0"
-gem "rubocop", "~> 1.92"
+gem "rubocop", "~> 1.93"
 
 gem "rbs", require: false # type signatures in sig/: bundle exec rbs -r date -I sig validate
 gem "yard", require: false # API docs: bundle exec yard stats --list-undoc
