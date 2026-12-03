@@ -195,7 +195,7 @@ jobs:
           GEM_HOST_API_KEY: Bearer ${{ secrets.GITHUB_TOKEN }}
         run: gem push --host "https://rubygems.pkg.github.com/${GITHUB_REPOSITORY_OWNER}" "pkg/fast_xlsx-${GITHUB_REF_NAME#v}.gem"
 
-      - uses: rubygems/configure-rubygems-credentials@v2.1.0
+      - uses: rubygems/configure-rubygems-credentials@v2.2.0
 
       - name: Push to RubyGems
         run: for gem in pkg/*.gem; do gem push "$gem"; done
