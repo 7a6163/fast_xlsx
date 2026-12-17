@@ -347,9 +347,13 @@ ws.data_validation(1, 2, 100, 2, type: :list, value: "=$Z$1:$Z$10")       # drop
 ws.data_validation(1, 3, 100, 3, type: :whole_number, criteria: :between, value: [1, 10],
                    input_title: "Quantity", input_message: "1 to 10",
                    error_title: "Invalid", error_message: "Enter a whole number from 1 to 10")
+ws.data_validation(1, 4, 100, 4, type: :date, criteria: :>=, value: Date.new(2026, 1, 1))
+ws.data_validation(1, 5, 100, 5, type: :time, criteria: :between,
+                   value: [Time.new(2026, 1, 1, 9), Time.new(2026, 1, 1, 17)])  # only the time of day counts
+ws.data_validation(1, 6, 100, 6, type: :custom, value: "=ISNUMBER(G2)")
 ```
 
-`type` is `:list`, `:whole_number`, `:decimal` or `:text_length`; the number types take the same `criteria` as `:cell` conditional formats.
+`type` is `:list`, `:whole_number`, `:decimal`, `:text_length`, `:date`, `:time` or `:custom`; the number, date and time types take the same `criteria` as `:cell` conditional formats. `:date` and `:time` take a `Date`, `DateTime` or `Time`; `:custom` takes a formula.
 
 ### Comments
 

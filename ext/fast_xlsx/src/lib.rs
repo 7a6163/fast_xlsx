@@ -735,6 +735,25 @@ fn validation_rule<T: TryConvert + IntoDataValidationValue>(
     Ok(comparison_rule!(DataValidationRule, cmp, T::try_convert))
 }
 
+// A Date, DateTime or Time, converted the way write converts it.
+// `time_of_day`: keep only the time, for a :time rule.
+fn validation_date(
+    ruby: &Ruby,
+    v: Value,
+    time_of_day: bool,
+) -> Result<rust_xlsxwriter::ExcelDateTime, Error> {
+    match CellValue::from_ruby(ruby, v)? {
+        CellValue::Date(serial, _) => {
+            let serial = if time_of_day { serial.fract() } else { serial };
+            rust_xlsxwriter::ExcelDateTime::from_serial_datetime(serial).map_err(xerr)
+        }
+        _ => Err(Error::new(
+            ruby.exception_type_error(),
+            format!("invalid date {}: use a Date or Time", v.inspect()),
+        )),
+    }
+}
+
 // Excel's 255-character limit, counted the way rust_xlsxwriter does (with the
 // long &[Page]-style codes shortened), which otherwise drops the text silently.
 fn check_header_footer(ruby: &Ruby, what: &str, text: &str) -> Result<(), Error> {
@@ -2119,6 +2138,9 @@ impl Worksheet {
                 ("whole_number", "whole_number"),
                 ("decimal", "decimal"),
                 ("text_length", "text_length"),
+                ("date", "date"),
+                ("time", "time"),
+                ("custom", "custom"),
             ],
         )? {
             "list" => match RArray::from_value(value) {
@@ -2137,6 +2159,18 @@ impl Worksheet {
             },
             "whole_number" => dv.allow_whole_number(validation_rule(ruby, criteria, value)?),
             "decimal" => dv.allow_decimal_number(validation_rule(ruby, criteria, value)?),
+            "custom" => dv.allow_custom(rust_xlsxwriter::Formula::new(String::try_convert(value)?)),
+            kind @ ("date" | "time") => {
+                let time = kind == "time";
+                let cmp = comparison(ruby, "validation criteria", criteria, value)?;
+                let rule =
+                    comparison_rule!(DataValidationRule, cmp, |v| validation_date(ruby, v, time));
+                if time {
+                    dv.allow_time(rule)
+                } else {
+                    dv.allow_date(rule)
+                }
+            }
             _ => dv.allow_text_length(validation_rule(ruby, criteria, value)?),
         };
         for (name, set) in [

@@ -366,9 +366,12 @@ module FastXlsx
 
     # Restricts what can be entered in the range; see the README.
     # @param range a cell range (see {Worksheet})
-    # @param type [Symbol] :list, :whole_number, :decimal or :text_length
+    # @param type [Symbol] :list, :whole_number, :decimal, :text_length, :date,
+    #   :time or :custom
     # @option options [Symbol] :criteria e.g. :>, :between
-    # @option options [Numeric, String, Array] :value
+    # @option options [Numeric, String, Date, Time, Array] :value a Date, DateTime
+    #   or Time for :date and :time (:time uses only the time of day), a formula
+    #   String for :custom
     # @option options [String] :input_title, :input_message, :error_title, :error_message
     # @return [self]
     def data_validation(*range, type:, **)

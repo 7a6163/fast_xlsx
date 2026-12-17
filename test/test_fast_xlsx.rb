@@ -1211,6 +1211,36 @@ class TestFastXlsx < Minitest::Test
                  ], data_validations(wb).map { |dv| dv.values_at(:type, :operator, :formula1, :formula2) })
   end
 
+  def test_data_validation_date_rule
+    wb = FastXlsx::Workbook.new
+    wb.add_worksheet.data_validation(0, 0, 0, 0, type: :date, criteria: :between,
+                                                 value: [Date.new(2026, 1, 1), Date.new(2026, 12, 31)])
+
+    assert_equal [%w[date 46023 46387]], data_validations(wb).map { |dv| dv.values_at(:type, :formula1, :formula2) }
+  end
+
+  def test_data_validation_time_rule_uses_the_time_of_day
+    wb = FastXlsx::Workbook.new
+    wb.add_worksheet.data_validation(0, 0, 0, 0, type: :time, criteria: :between,
+                                                 value: [Time.new(2026, 5, 1, 9, 0, 0), Time.new(2030, 1, 1, 18, 0, 0)])
+
+    assert_equal [%w[time 0.375 0.75]], data_validations(wb).map { |dv| dv.values_at(:type, :formula1, :formula2) }
+  end
+
+  def test_data_validation_date_rejects_a_non_date
+    ws = FastXlsx::Workbook.new.add_worksheet
+    error = assert_raises(TypeError) { ws.data_validation(0, 0, 0, 0, type: :date, criteria: :>, value: "2026-01-01") }
+    assert_includes error.message, "2026-01-01"
+  end
+
+  def test_data_validation_custom_formula
+    wb = FastXlsx::Workbook.new
+    wb.add_worksheet.data_validation(0, 0, 9, 0, type: :custom, value: "=ISNUMBER(A1)")
+
+    assert_equal [["A1:A10", "custom", "ISNUMBER(A1)"]],
+                 data_validations(wb).map { |dv| dv.values_at(:sqref, :type, :formula1) }
+  end
+
   def test_data_validation_messages
     wb = FastXlsx::Workbook.new
     wb.add_worksheet.data_validation(0, 0, 0, 0, type: :list, value: %w[Y N],

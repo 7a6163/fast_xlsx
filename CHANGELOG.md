@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Added
+
+- `data_validation` types `:date` and `:time`, which take a `Date`, `DateTime` or `Time` with the usual `criteria:` (`:time` uses only the time of day), and `:custom`, which takes a formula: `type: :custom, value: "=ISNUMBER(A1)"`.
+
 ## [1.2.1] - 2026-12-17
 
 ### Fixed
