@@ -1,5 +1,22 @@
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-17
+
+### Fixed
+
+Updated rust_xlsxwriter from 0.102 to 0.106. The fixes that affect fast_xlsx:
+
+- Cell text that looks like rich string XML, such as `<r>abc</r>`, is escaped. It was written as is, and Excel could not open the file.
+- `memory: :constant` and `:low`: rows with formats, heights or hidden flags are no longer duplicated or left out, and `group_rows` outline levels are written.
+- A `save` that fails no longer leaves an empty file or truncates an existing one.
+- A table, merged range or autofilter that is rejected for overlapping no longer leaves reserved cells that could cause a panic later.
+- `:icon_set` conditional formats: `reverse: true`, `icons_only: true` and the rule types are now written correctly for the 3 stars, 3 triangles and 5 boxes icon sets.
+- Literal `_xHHHH_` text in worksheet names, table headers, font names, formulas, rich strings, comments and headers is kept as is, and tabs and carriage returns in table headers are escaped.
+- A formula that ends in an array constant, like `={1,2,3}`, keeps its closing brace.
+- Escaped codes like `&&[Page]` in headers and footers stay literal text.
+- `group_rows` and `group_columns` set the outline level correctly, also on rows and columns with no other settings.
+- `autofit` is faster on sparse worksheets.
+
 ## [1.2.0] - 2026-11-19
 
 Upgrading is recommended: 1.1.0 and earlier are affected by the issues under Security. A chart `title:`, `x_axis:`, `y_axis:` or series `name:` written as a cell reference String (`"Sheet1!$A$1"`) now raises; pass `FastXlsx::Formula.new("Sheet1!$A$1")` instead.
