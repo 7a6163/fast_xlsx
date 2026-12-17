@@ -427,7 +427,7 @@ Numbers are converted like Ruby's own methods do (`to_int`), so `1.9` as a row i
 
 ## Performance
 
-Apple Silicon, Ruby 4.0.5. Each library uses its own idiomatic row-append API; xlsxtream is a streaming writer with fewer features.
+Apple Silicon, Ruby 4.0.10. Each library uses its own idiomatic row-append API; xlsxtream is a streaming writer with fewer features.
 
 ### Speed
 
@@ -435,15 +435,15 @@ Apple Silicon, Ruby 4.0.5. Each library uses its own idiomatic row-append API; x
 
 | Library | Time | vs fastest | Ruby objects allocated |
 |---|---:|---:|---:|
-| **fast_xlsx** (`memory: :constant`) | **75 ms** | 1.0x | 7 |
-| **fast_xlsx** (`memory: :low`) | **81 ms** | 1.1x | 7 |
-| **fast_xlsx** | **85 ms** | 1.1x | 10 |
-| [xlsxtream](https://github.com/felixbuenemann/xlsxtream) 3.1 | 173 ms | 2.3x | 561,740 |
-| [fast_excel](https://github.com/Paxa/fast_excel) 0.5 (constant_memory) | 204 ms | 2.7x | 20,079 |
-| [fast_excel](https://github.com/Paxa/fast_excel) 0.5 | 238 ms | 3.2x | 320,076 |
-| [write_xlsx](https://github.com/cxn03651/write_xlsx) 1.15 | 592 ms | 7.9x | 1,483,899 |
-| [caxlsx](https://github.com/caxlsx/caxlsx) 4.5 | 671 ms | 8.9x | 745,122 |
-| [rubyXL](https://github.com/weshatheleopard/rubyXL) 3.4 | 2571 ms | 34.1x | 8,700,448 |
+| **fast_xlsx** (`memory: :constant`) | **43 ms** | 1.0x | 7 |
+| **fast_xlsx** (`memory: :low`) | **48 ms** | 1.1x | 7 |
+| **fast_xlsx** | **50 ms** | 1.2x | 10 |
+| [xlsxtream](https://github.com/felixbuenemann/xlsxtream) 3.1 | 94 ms | 2.2x | 561,752 |
+| [fast_excel](https://github.com/Paxa/fast_excel) 0.5 (constant_memory) | 107 ms | 2.5x | 20,079 |
+| [fast_excel](https://github.com/Paxa/fast_excel) 0.5 | 131 ms | 3.1x | 320,076 |
+| [write_xlsx](https://github.com/cxn03651/write_xlsx) 1.15 | 310 ms | 7.2x | 1,483,895 |
+| [caxlsx](https://github.com/caxlsx/caxlsx) 4.5 | 349 ms | 8.1x | 745,121 |
+| [rubyXL](https://github.com/weshatheleopard/rubyXL) 3.4 | 1386 ms | 32.3x | 8,700,447 |
 
 All outputs are 689–750 KB.
 
