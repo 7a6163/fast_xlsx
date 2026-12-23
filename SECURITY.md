@@ -6,8 +6,8 @@ Security fixes go into the latest release of the newest minor version.
 
 | Version | Supported |
 |---|---|
-| 1.2.x | ✅ |
-| < 1.2 | ❌ (upgrade to 1.2.x; the [changelog](CHANGELOG.md) lists every change) |
+| 1.3.x | ✅ |
+| < 1.3 | ❌ (upgrade to 1.3.x; the [changelog](CHANGELOG.md) lists every change) |
 
 ## Reporting a vulnerability
 
