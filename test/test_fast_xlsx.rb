@@ -720,6 +720,18 @@ class TestFastXlsx < Minitest::Test
     assert_raises(ArgumentError) { ws.default_row_height(-1) }
   end
 
+  # A height that rounds to 0 pixels made saving a sheet with a comment, image
+  # or chart loop forever.
+  def test_default_row_height_is_at_least_half_a_pixel
+    wb = FastXlsx::Workbook.new
+    ws = wb.add_worksheet
+    assert_raises(ArgumentError) { ws.default_row_height(0.374) }
+    ws.default_row_height(0.375)
+    ws.write_comment(0, 0, "note")
+
+    assert_in_delta 0.75, Float(sheet_doc(wb).at("sheetFormatPr")["defaultRowHeight"])
+  end
+
   def test_selection_and_top_left_cell
     wb = FastXlsx::Workbook.new
     ws = wb.add_worksheet
@@ -813,6 +825,17 @@ class TestFastXlsx < Minitest::Test
     xml = Nokogiri::XML(sheet_xml(wb)).remove_namespaces!
     assert_equal %w[20 40], xml.css("rowBreaks brk").map { |b| b["id"] }
     assert_equal %w[5], xml.css("colBreaks brk").map { |b| b["id"] }
+  end
+
+  # rust_xlsxwriter panicked on a list with nothing but 0, which ended the process.
+  def test_a_page_break_before_the_first_row_or_column_does_nothing
+    wb = FastXlsx::Workbook.new
+    wb.add_worksheet.page_breaks([0]).vertical_page_breaks([0, 0])
+    wb.add_worksheet.page_breaks([0, 5])
+
+    first, second = [1, 2].map { |n| sheet_doc(wb, n) }
+    assert_empty first.css("brk")
+    assert_equal %w[5], second.css("brk").map { |b| b["id"] }
   end
 
   def test_worksheet_by_name_returns_the_same_worksheet
@@ -1657,6 +1680,118 @@ class TestFastXlsx < Minitest::Test
     assert_script_prints_ok(script, "writing from another thread while saving")
   end
 
+  # Converting a value can run Ruby code that writes to the same sheet, directly
+  # or by letting another thread run. The row to write to was chosen before
+  # that, so one row replaced the other.
+  def test_rows_appended_while_a_value_is_converted_are_kept
+    %i[standard constant low].each do |memory|
+      wb = FastXlsx::Workbook.new(memory: memory)
+      ws = wb.add_worksheet
+      ws << [value_that { ws << ["a"] }]
+      ws.append([value_that { ws << ["b"] }])
+      ws.concat([[value_that { ws << ["c"] }]])
+
+      assert_equal [["a"], ["outer"], ["b"], ["outer"], ["c"], ["outer"]], rows(wb), memory
+    end
+  end
+
+  def test_constant_memory_rejects_a_write_to_a_row_flushed_while_its_value_is_converted
+    wb = FastXlsx::Workbook.new(memory: :constant)
+    ws = wb.add_worksheet
+    late = value_that { ws << ["a"] << ["b"] }
+
+    assert_raises(FastXlsx::Error) { ws.write(0, 0, late) }
+    assert_raises(FastXlsx::Error) { ws.merge_range(1, 0, 1, 1, value_that { ws << ["c"] << ["d"] }) }
+    assert_equal [["a"], ["b"], ["c"], ["d"]], rows(wb)
+  end
+
+  def value_that(&block)
+    Object.new.tap do |value|
+      value.define_singleton_method(:to_s) do
+        block.call
+        "outer"
+      end
+    end
+  end
+
+  # rust_xlsxwriter panics when it can't write to its temp file, and a panic
+  # ends the process. A file size limit stands in for a full disk.
+  def test_a_full_temp_directory_raises_and_the_workbook_cannot_be_used_after
+    skip "no file size limit on Windows" if Gem.win_platform?
+    script = <<~'RUBY'
+      require "fast_xlsx"
+      trap("XFSZ", "IGNORE")
+      Process.setrlimit(:FSIZE, 50_000)
+      $stderr.reopen(File::NULL) # Rust reports the panic there
+      expect = lambda do |message, &block|
+        block.call
+        abort "nothing raised, expected #{message}"
+      rescue FastXlsx::Error => e
+        abort "#{e.message}, expected #{message}" unless e.message.match?(message)
+      end
+      %i[constant low].each do |memory|
+        wb = FastXlsx::Workbook.new(memory: memory)
+        ws = wb.add_worksheet
+        expect.(/File too large/) { 10_000.times { |n| ws << [n, n, n, n] } }
+        [-> { ws << [1] }, -> { ws.write(20_000, 0, 1) }, -> { ws.name }, -> { ws.activate }, -> { wb.add_worksheet },
+         -> { wb.define_name("A", "=1") }, -> { wb.properties(title: "t") }, -> { wb.to_xlsx }].each do |call|
+          expect.(/can't be used/, &call)
+        end
+      end
+      # The last rows are only written to the temp file when saving.
+      ws = (wb = FastXlsx::Workbook.new(memory: :constant)).add_worksheet
+      ws << ["x"]
+      Process.setrlimit(:FSIZE, 0)
+      expect.(/File too large/) { wb.to_xlsx }
+      print "ok"
+    RUBY
+    assert_script_prints_ok(script, "writing to a full temp directory")
+  end
+
+  # Ruby doesn't see the memory (or temp files) of a workbook. Unless told, it
+  # has no reason to collect the ones a process is done with.
+  def test_cells_and_images_count_toward_the_next_gc
+    ws = FastXlsx::Workbook.new.add_worksheet
+    constant = FastXlsx::Workbook.new(memory: :constant).add_worksheet
+    row = Array.new(100, 1)
+    text = ["x" * 10_000]
+    image = Tempfile.new(["logo", ".png"], binmode: true)
+    image.write(XlsxHelpers::PNG_4X2, "\0" * 1_000_000)
+    image.close
+
+    assert_operator reported_bytes { 50.times { ws << row } }, :>=, 50 * 100 * 100
+    assert_operator reported_bytes { 50.times { constant << row } }, :>=, 50 * 100 * 40
+    assert_operator reported_bytes { 50.times { ws << text } }, :>=, 50 * 10_000
+    assert_operator reported_bytes { 500.times { |n| ws.write(200, n, 1) } }, :>=, 500 * 100
+    # Ruby counts the String the file is read into: the other half is the copy.
+    assert_operator reported_bytes { ws.insert_image(0, 0, image.path) }, :>=, 2_000_000
+    assert_operator reported_bytes { ws.embed_image(0, 0, image.path) }, :>=, 2_000_000
+  end
+
+  # A minor GC keeps this counter, so it shows what freeing the sheets took back.
+  def test_a_freed_worksheet_no_longer_counts_toward_the_next_gc
+    row = Array.new(100, 1)
+    GC.start
+    GC.disable
+    20.times { FastXlsx::Workbook.new.add_worksheet.concat([row] * 50) } # 1 MB each
+    before = GC.stat(:oldmalloc_increase_bytes)
+    GC.start(full_mark: false)
+
+    assert_operator before - GC.stat(:oldmalloc_increase_bytes), :>, 10_000_000
+  ensure
+    GC.enable
+  end
+
+  def reported_bytes
+    GC.start
+    GC.disable
+    before = GC.stat(:malloc_increase_bytes)
+    yield
+    GC.stat(:malloc_increase_bytes) - before
+  ensure
+    GC.enable
+  end
+
   # Runs Ruby code that could deadlock in a child process, so a deadlock fails
   # the test instead of hanging the suite.
   def assert_script_prints_ok(script, what)
@@ -1689,6 +1824,7 @@ class TestFastXlsx < Minitest::Test
   def test_a_row_that_fails_to_write_leaves_no_cells
     {
       "string over 32,767 chars" => "x" * 40_000,
+      "emoji, which count twice" => "\u{1F600}" * 20_000,
       "invalid UTF-8" => "caf\xE9".dup.force_encoding("UTF-8"),
       "URL over 2,083 chars" => FastXlsx::URL.new("https://example.com/#{"a" * 3000}")
     }.each do |label, bad|
@@ -1701,14 +1837,15 @@ class TestFastXlsx < Minitest::Test
     end
   end
 
-  # The limit counts characters, not bytes: "é" is 2 bytes.
+  # The limit counts UTF-16 units, not bytes: "é" is 1 (2 bytes), an emoji 2.
   def test_strings_up_to_excels_limit_are_written
     longest = "é#{"x" * 32_766}" # 32,767 characters, 32,768 bytes
     multibyte = "é" * 20_000
+    emoji = "\u{1F600}" * 16_383
     wb = FastXlsx::Workbook.new
-    wb.add_worksheet << [longest, multibyte]
+    wb.add_worksheet << [longest, multibyte, emoji]
 
-    assert_equal [[longest, multibyte]], rows(wb)
+    assert_equal [[longest, multibyte, emoji]], rows(wb)
   end
 
   def test_a_row_with_more_columns_than_excel_allows_leaves_no_cells

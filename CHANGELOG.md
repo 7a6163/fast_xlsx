@@ -4,6 +4,18 @@
 
 - `data_validation` types `:date` and `:time`, which take a `Date`, `DateTime` or `Time` with the usual `criteria:` (`:time` uses only the time of day), and `:custom`, which takes a formula: `type: :custom, value: "=ISNUMBER(A1)"`.
 
+### Changed
+
+- `default_row_height` raises `ArgumentError` for a height below 0.375 points. It is rounded to 0 pixels, and saving a sheet with such a height and an image, chart or comment never finished.
+
+### Fixed
+
+- A full temp directory in `memory: :constant` and `:low` mode raises `FastXlsx::Error` instead of ending the Ruby process, which `rescue` could not prevent. The same goes for any other panic in rust_xlsxwriter while it writes or saves. The workbook can't be used after that: writing to it or saving it raises `FastXlsx::Error` too.
+- `page_breaks([0])` and `vertical_page_breaks([0])` do nothing instead of ending the process.
+- Rows appended with `<<`, `append` or `concat` from several threads, or by a value's `to_s`, no longer replace each other. In `memory: :constant` and `:low` mode, `write` and `merge_range` raise if the row went to disk while their value was converted; the value was dropped.
+- Ruby's garbage collector now takes the memory and temp files of a workbook into account. A process that made many exports could keep finished workbooks until it ran out of memory or disk space.
+- A string with emoji (or other characters that count twice toward Excel's limit of 32,767) that is too long no longer leaves its row half written.
+
 ## [1.2.1] - 2026-12-17
 
 ### Fixed
