@@ -1,7 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::LazyLock;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use magnus::{
     function, method, prelude::*, r_hash::ForEach, typed_data::Obj, value::Lazy, Error,
@@ -154,6 +153,12 @@ fn check_last_row(last: u32) -> Result<(), Error> {
     }
 }
 
+// rust_xlsxwriter drops a page break at 0, which does nothing, and then panics
+// if there is no other.
+fn nonzero(breaks: Vec<u32>) -> Vec<u32> {
+    breaks.into_iter().filter(|&at| at > 0).collect()
+}
+
 fn check_size(ruby: &Ruby, what: &str, size: f64, max: f64) -> Result<(), Error> {
     if (0.0..=max).contains(&size) {
         return Ok(());
@@ -165,6 +170,32 @@ fn check_size(ruby: &Ruby, what: &str, size: f64, max: f64) -> Result<(), Error>
 }
 
 type Shared = Arc<Mutex<rust_xlsxwriter::Workbook>>;
+
+fn lock(wb: &Shared) -> Result<MutexGuard<'_, rust_xlsxwriter::Workbook>, XlsxError> {
+    wb.lock().map_err(|_| {
+        XlsxError::CustomError("this workbook can't be used after an internal error".into())
+    })
+}
+
+// rust_xlsxwriter panics on some failures, e.g. a full temp directory in
+// :constant / :low mode, and magnus raises a panic as `fatal`, which ends the
+// whole process: return an error instead. The panic leaves the workbook half
+// written and its mutex poisoned, so every later use of it fails in `lock`.
+fn with_wb<T>(
+    wb: &Shared,
+    f: impl FnOnce(&mut rust_xlsxwriter::Workbook) -> Result<T, XlsxError>,
+) -> Result<T, XlsxError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut *lock(wb)?))).unwrap_or_else(
+        |panic| {
+            let message = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("unknown");
+            Err(XlsxError::CustomError(format!("internal error: {message}")))
+        },
+    )
+}
 
 // Runs `f` without Ruby's global lock, so other Ruby threads run meanwhile.
 // `f` must not touch any Ruby object, and must release the workbook mutex
@@ -246,6 +277,19 @@ struct Worksheet {
     // rust_xlsxwriter copies the default row height into a row then, so
     // default_row_height must come first.
     row_options_set: Cell<bool>,
+    // Total given to report_bytes, taken back when Ruby frees the worksheet.
+    reported_bytes: Cell<usize>,
+}
+
+impl Drop for Worksheet {
+    fn drop(&mut self) {
+        adjust_gc(-(self.reported_bytes.get() as isize));
+    }
+}
+
+fn adjust_gc(bytes: isize) {
+    // SAFETY: only changes counters. Called with the GVL, or by the GC itself.
+    unsafe { rb_sys::rb_gc_adjust_memory_usage(bytes as rb_sys::ssize_t) }
 }
 
 struct TableColumnFormat {
@@ -265,7 +309,7 @@ impl Workbook {
     }
 
     fn add_worksheet(&self, name: Option<String>) -> Result<Worksheet, Error> {
-        let mut wb = self.inner.lock().unwrap();
+        let mut wb = lock(&self.inner).map_err(xerr)?;
         // Excel sheet names are case-insensitive; rust_xlsxwriter only notices
         // a clash when saving.
         let taken: Vec<String> = wb
@@ -317,6 +361,7 @@ impl Workbook {
             formatted_columns: RefCell::new(Vec::new()),
             formatted_rows: RefCell::new(Vec::new()),
             row_options_set: Cell::new(false),
+            reported_bytes: Cell::new(0),
         })
     }
 
@@ -324,25 +369,23 @@ impl Workbook {
     // Ruby's global lock. The mutex guard is dropped inside the closure.
     fn to_xlsx(ruby: &Ruby, rb_self: &Self) -> Result<RString, Error> {
         let inner = &rb_self.inner;
-        let buf = without_gvl(|| inner.lock().unwrap().save_to_buffer()).map_err(xerr)?;
+        let buf = without_gvl(|| with_wb(inner, |wb| wb.save_to_buffer())).map_err(xerr)?;
         Ok(ruby.str_from_slice(&buf))
     }
 
     fn save(&self, path: String) -> Result<(), Error> {
         let inner = &self.inner;
-        without_gvl(|| inner.lock().unwrap().save(path).map(|_| ())).map_err(xerr)
+        without_gvl(|| with_wb(inner, |wb| wb.save(path))).map_err(xerr)
     }
 
     // "Name" for the whole workbook, "Sheet1!Name" for one sheet. Duplicate
     // names and unknown sheets are reported when saving, since sheets can be
     // added after the name.
     fn define_name(rb_self: Obj<Self>, name: String, formula: String) -> Result<Obj<Self>, Error> {
-        rb_self
-            .inner
-            .lock()
-            .unwrap()
-            .define_name(name, &formula)
-            .map_err(xerr)?;
+        with_wb(&rb_self.inner, |wb| {
+            wb.define_name(name, &formula).map(|_| ())
+        })
+        .map_err(xerr)?;
         Ok(rb_self)
     }
 
@@ -369,7 +412,7 @@ impl Workbook {
             };
             Ok(ForEach::Continue)
         })?;
-        rb_self.inner.lock().unwrap().set_properties(&props);
+        lock(&rb_self.inner).map_err(xerr)?.set_properties(&props);
         Ok(())
     }
 }
@@ -531,7 +574,7 @@ impl CellValue {
                 RefCell::new(rust_xlsxwriter::Worksheet::new());
         }
         match self {
-            CellValue::Text(s) if s.chars().count() > MAX_CHARS => {
+            CellValue::Text(s) if s.encode_utf16().count() > MAX_CHARS => {
                 Err(xerr(XlsxError::MaxStringLengthExceeded))
             }
             // URLs and rich strings have more rules; let the writer apply them.
@@ -1202,6 +1245,23 @@ impl Worksheet {
             .set(self.last_written_row.get().max(row));
     }
 
+    // Ruby can't see the memory and temp files of a workbook. Without a rough
+    // size it has no reason to run the major GC that frees finished ones, and
+    // they pile up until the process runs out of either.
+    fn report_bytes(&self, bytes: usize) {
+        self.reported_bytes.set(self.reported_bytes.get() + bytes);
+        adjust_gc(bytes as isize);
+    }
+
+    // Measured on 5-column rows: about 200 bytes a cell in memory, 60 on disk.
+    fn cell_bytes(&self, value: &CellValue) -> usize {
+        let text = match value {
+            CellValue::Text(s) => s.len(),
+            _ => 0,
+        };
+        text + if self.flushes_rows { 60 } else { 200 }
+    }
+
     // rust_xlsxwriter silently drops writes to rows it has already flushed.
     fn check_not_flushed(&self, ruby: &Ruby, row: u32) -> Result<(), Error> {
         if self.flushes_rows && row < self.last_written_row.get() {
@@ -1219,8 +1279,7 @@ impl Worksheet {
         &self,
         f: impl FnOnce(&mut rust_xlsxwriter::Worksheet) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let mut wb = self.wb.lock().unwrap();
-        f(wb.worksheet_from_index(self.index).map_err(xerr)?)
+        with_wb(&self.wb, |wb| Ok(f(wb.worksheet_from_index(self.index)?))).map_err(xerr)?
     }
 
     // The format a value is written with: its own, else its table column's.
@@ -1271,13 +1330,7 @@ impl Worksheet {
         }
     }
 
-    fn write_row(
-        &self,
-        ruby: &Ruby,
-        row: u32,
-        cells: RArray,
-        format: &RowFormat,
-    ) -> Result<(), Error> {
+    fn write_row(&self, ruby: &Ruby, cells: RArray, format: &RowFormat) -> Result<(), Error> {
         // Convert the whole row first: no lock is held while Ruby code runs,
         // and a value that fails to convert leaves the row unwritten.
         let mut values = Vec::with_capacity(cells.len());
@@ -1292,6 +1345,9 @@ impl Worksheet {
             values.push((col, CellValue::from_ruby(ruby, v)?, format.at(i)?));
             Ok(())
         })?;
+        // Only now: that Ruby code, or another thread it let run, may have
+        // appended rows.
+        let row = self.next_row.get();
         let tables = self.table_formats.borrow();
         let rows = self.formatted_rows.borrow();
         let columns = self.formatted_columns.borrow();
@@ -1312,6 +1368,7 @@ impl Worksheet {
             }
             Ok(())
         })?;
+        self.report_bytes(values.iter().map(|(_, v, _)| self.cell_bytes(v)).sum());
         self.advance(row);
         self.note_written(row);
         Ok(())
@@ -1373,11 +1430,11 @@ impl Worksheet {
         v: Value,
         format: Option<&Format>,
     ) -> Result<(), Error> {
-        rb_self.check_not_flushed(ruby, row)?;
         // Converting the value can run Ruby code, and a Format made from a
         // Hash is only kept alive by Format._coerce's cache: keep our own copy.
         let style = format.map(|f| f.0.clone());
         let value = CellValue::from_ruby(ruby, v)?;
+        rb_self.check_not_flushed(ruby, row)?; // after that code, which may write rows
         let tables = rb_self.table_formats.borrow();
         let rows = rb_self.formatted_rows.borrow();
         let columns = rb_self.formatted_columns.borrow();
@@ -1397,6 +1454,7 @@ impl Worksheet {
                 ),
             )
         })?;
+        rb_self.report_bytes(rb_self.cell_bytes(&value));
         rb_self.advance(row);
         rb_self.note_written(row);
         Ok(())
@@ -1409,19 +1467,19 @@ impl Worksheet {
         format: Value,
     ) -> Result<Obj<Self>, Error> {
         let format = RowFormat::from_value(format)?;
-        rb_self.write_row(ruby, rb_self.next_row.get(), cells, &format)?;
+        rb_self.write_row(ruby, cells, &format)?;
         Ok(rb_self)
     }
 
     fn push(ruby: &Ruby, rb_self: Obj<Self>, cells: RArray) -> Result<Obj<Self>, Error> {
-        rb_self.write_row(ruby, rb_self.next_row.get(), cells, &RowFormat::Same(None))?;
+        rb_self.write_row(ruby, cells, &RowFormat::Same(None))?;
         Ok(rb_self)
     }
 
     fn concat(ruby: &Ruby, rb_self: Obj<Self>, rows: RArray) -> Result<Obj<Self>, Error> {
         each_entry(rows, |_, r| {
             let cells = RArray::try_convert(r)?;
-            rb_self.write_row(ruby, rb_self.next_row.get(), cells, &RowFormat::Same(None))
+            rb_self.write_row(ruby, cells, &RowFormat::Same(None))
         })?;
         Ok(rb_self)
     }
@@ -1558,11 +1616,12 @@ impl Worksheet {
         rb_self: Obj<Self>,
         height: f64,
     ) -> Result<Obj<Self>, Error> {
-        // rust_xlsxwriter ignores 0.
-        if height == 0.0 {
+        // rust_xlsxwriter ignores 0. It rounds heights to whole pixels, and with
+        // 0 pixels it never finds the row where an image, chart or comment ends.
+        if (0.0..0.375).contains(&height) {
             return Err(Error::new(
                 ruby.exception_arg_error(),
-                "invalid default row height 0: use a number above 0",
+                format!("invalid default row height {height}: use 0.375..409"),
             ));
         }
         check_size(ruby, "row height", height, 409.0)?;
@@ -1682,12 +1741,16 @@ impl Worksheet {
     }
 
     fn set_page_breaks(rb_self: Obj<Self>, rows: Vec<u32>) -> Result<Obj<Self>, Error> {
-        rb_self.with_ws(|ws| ws.set_page_breaks(&rows).map(|_| ()).map_err(xerr))?;
+        rb_self.with_ws(|ws| ws.set_page_breaks(&nonzero(rows)).map(|_| ()).map_err(xerr))?;
         Ok(rb_self)
     }
 
     fn set_vertical_page_breaks(rb_self: Obj<Self>, cols: Vec<u32>) -> Result<Obj<Self>, Error> {
-        rb_self.with_ws(|ws| ws.set_vertical_page_breaks(&cols).map(|_| ()).map_err(xerr))?;
+        rb_self.with_ws(|ws| {
+            ws.set_vertical_page_breaks(&nonzero(cols))
+                .map(|_| ())
+                .map_err(xerr)
+        })?;
         Ok(rb_self)
     }
 
@@ -1704,6 +1767,8 @@ impl Worksheet {
         v: Value,
         format: Option<&Format>,
     ) -> Result<Obj<Self>, Error> {
+        // First: it can run Ruby code that writes rows or merges ranges.
+        let value = CellValue::from_ruby(ruby, v)?;
         rb_self.check_not_flushed(ruby, first_row)?;
         // rust_xlsxwriter blanks the range before it notices an overlap, which
         // wipes the earlier merge's value, so check first.
@@ -1734,7 +1799,6 @@ impl Worksheet {
                 ),
             ));
         }
-        let value = CellValue::from_ruby(ruby, v)?;
         let tables = rb_self.table_formats.borrow();
         let rows = rb_self.formatted_rows.borrow();
         let columns = rb_self.formatted_columns.borrow();
@@ -2276,6 +2340,7 @@ impl Worksheet {
                 .map(|_| ())
                 .map_err(xerr)
         })?;
+        rb_self.report_bytes(bytes.len());
         Ok(rb_self)
     }
 
@@ -2323,6 +2388,7 @@ impl Worksheet {
             .map(|_| ())
             .map_err(xerr)
         })?;
+        rb_self.report_bytes(bytes.len());
         rb_self.advance(row);
         Ok(rb_self)
     }
@@ -2479,7 +2545,7 @@ impl Worksheet {
     }
 
     fn activate(rb_self: Obj<Self>) -> Result<Obj<Self>, Error> {
-        let mut wb = rb_self.wb.lock().unwrap();
+        let mut wb = lock(&rb_self.wb).map_err(xerr)?;
         // rust_xlsxwriter leaves sheets activated earlier selected, which
         // groups them in Excel (edits then go to all of them).
         for (i, ws) in wb.worksheets_mut().iter_mut().enumerate() {
