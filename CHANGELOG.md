@@ -1,3 +1,10 @@
+## [Unreleased]
+
+### Fixed
+
+- `conditional_format type: :cell` with an empty string or a single `"` as the value writes a valid rule. The formula was empty or an unclosed quote.
+- `conditional_format type: :cell` and `data_validation type: :decimal` raise `ArgumentError` for NaN and infinity, which were written as the formulas `NaN` and `inf`.
+
 ## [1.3.0] - 2026-12-23
 
 ### Added

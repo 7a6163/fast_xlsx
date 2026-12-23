@@ -2651,6 +2651,17 @@ class TestFastXlsx < Minitest::Test
     assert_equal ['"""x""&A2&""y"""'], rule.call(type: :cell, criteria: :==, value: '"x"&A2&"y"')
     assert_equal ['"x""y"'], rule.call(type: :cell, criteria: :==, value: 'x"y')
     assert_equal ['"x"'], rule.call(type: :cell, criteria: :==, value: '"x"') # already quoted, as before
+    assert_equal ['""""'], rule.call(type: :cell, criteria: :==, value: '"')
+    assert_equal ['""'], rule.call(type: :cell, criteria: :==, value: "")
+  end
+
+  # They were written as the formulas NaN and inf.
+  def test_rules_reject_numbers_that_are_not_finite
+    ws = FastXlsx::Workbook.new.add_worksheet
+    [Float::NAN, Float::INFINITY, -Float::INFINITY].each do |number|
+      assert_raises(ArgumentError) { ws.conditional_format("A1", type: :cell, criteria: :>, value: number) }
+      assert_raises(ArgumentError) { ws.data_validation("A1", type: :decimal, criteria: :between, value: [0, number]) }
+    end
   end
 
   # The Format made from a Hash lives only in Format._coerce's cache, and

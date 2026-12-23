@@ -678,19 +678,33 @@ fn choice<T: Clone>(
         })
 }
 
+// A number for a rule. NaN and infinity would be written as the formulas `NaN`
+// and `inf`, which are not numbers in Excel.
+fn finite(ruby: &Ruby, v: Value) -> Result<f64, Error> {
+    let n = f64::try_convert(v)?;
+    if n.is_finite() {
+        return Ok(n);
+    }
+    Err(Error::new(
+        ruby.exception_arg_error(),
+        format!("invalid rule value {n}: use a finite number"),
+    ))
+}
+
 // A number or string compared against in a conditional format rule.
 fn cf_value(ruby: &Ruby, v: Value) -> Result<ConditionalFormatValue, Error> {
     if let Some(s) = RString::from_value(v) {
         let s = s.to_string()?;
-        // rust_xlsxwriter writes a "quoted" string as is, so one with a lone
-        // quote inside would continue as formula text: quote it here instead.
+        // rust_xlsxwriter writes an empty string, and any that starts and ends
+        // with a quote, as is. Only a whole "quoted" string is valid that way:
+        // quote the others here.
         let inner = s.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
-        if inner.is_some_and(|inner| inner.replace("\"\"", "").contains('"')) {
-            return Ok(format!("\"{}\"", s.replace('"', "\"\"")).into());
+        if inner.is_some_and(|inner| !inner.replace("\"\"", "").contains('"')) {
+            return Ok(s.into());
         }
-        Ok(s.into())
+        Ok(format!("\"{}\"", s.replace('"', "\"\"")).into())
     } else if v.is_kind_of(ruby.class_numeric()) {
-        Ok(f64::try_convert(v)?.into())
+        Ok(finite(ruby, v)?.into())
     } else {
         Err(Error::new(
             ruby.exception_arg_error(),
@@ -2222,7 +2236,12 @@ impl Worksheet {
                     .allow_list_formula(rust_xlsxwriter::Formula::new(String::try_convert(value)?)),
             },
             "whole_number" => dv.allow_whole_number(validation_rule(ruby, criteria, value)?),
-            "decimal" => dv.allow_decimal_number(validation_rule(ruby, criteria, value)?),
+            "decimal" => {
+                let cmp = comparison(ruby, "validation criteria", criteria, value)?;
+                dv.allow_decimal_number(comparison_rule!(DataValidationRule, cmp, |v| finite(
+                    ruby, v
+                )))
+            }
             "custom" => dv.allow_custom(rust_xlsxwriter::Formula::new(String::try_convert(value)?)),
             kind @ ("date" | "time") => {
                 let time = kind == "time";
